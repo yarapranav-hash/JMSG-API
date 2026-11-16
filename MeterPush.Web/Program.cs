@@ -161,10 +161,22 @@ api.MapGet("/plans/{id}", (string id) =>
 {
     if (!Runner.Plans.TryGetValue(id, out var sp)) return Results.NotFound(new { error = "This preview has expired. Run Preview again." });
     var p = sp.Plan;
+    // Meters accepted this month that this preview cannot rebuild (sent from a file, or no reading on the closing days now): without them the
+    // "already sent" card would be lower than the unique-sent box. Only for a full preview of the meter data.
+    int sentOutside = 0, viaPreview = 0, viaFile = 0, sentTotal = 0;
+    if (!p.Quick && p.FileName == null && sp.Opts.Limit <= 0)
+        try
+        {
+            using var db = new SqlConnection(connStr); db.Open();
+            (viaPreview, viaFile, sentTotal) = MonthSources(db, new DateTime(p.PushDate.Year, p.PushDate.Month, 1));
+            var inPlan = p.Items.Select(i => MeterList.Norm(i.ServiceNo)).Concat(p.Skips.Select(s => MeterList.Norm(s.ServiceNo))).ToHashSet();
+            sentOutside = MonthBest(db, new DateTime(p.PushDate.Year, p.PushDate.Month, 1)).Count(kv => kv.Value.Status == "OK" && !inPlan.Contains(kv.Key));
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException) { }
     return Results.Ok(new
     {
         planId = sp.Id, pushDate = p.PushDate.ToString("yyyy-MM-dd"), endpoint = p.Endpoint, created = sp.Created, sent = sp.Sent,
-        toSend = p.ToSend.Count, alreadySent = p.Items.Count(i => i.Done), skipped = p.FileName != null ? p.Skips.Count : p.NewSkips,
+        toSend = p.ToSend.Count, alreadySent = p.Items.Count(i => i.Done) + sentOutside, sentOutside, viaPreview, viaFile, sentTotal, skipped = p.FileName != null ? p.Skips.Count : p.NewSkips,
         limit = sp.Opts.Limit, ignoreLog = sp.Opts.IgnoreLog, quick = p.Quick, examined = p.Examined, fileName = p.FileName,
         openingFile = p.OpeningFileName, openingFromFile = p.OpeningFromFile, openingMismatch = p.OpeningMismatch,
         skippedBreakdown = p.Skips.Where(s => p.FileName != null || !s.Done).GroupBy(s => SkipLabel(s.Why))
@@ -599,6 +611,25 @@ SELECT ServiceNo, Status, Detail, PushDate FROM (
     return d;
 }
 
+// Meters accepted (OK) in the month, by how they were sent: from an uploaded file (log text ends with MonthlyPush.FromFileMark) or from the
+// preview / automatic run. A meter sent both ways is in both numbers; `total` counts it once.
+static (int viaPreview, int viaFile, int total) MonthSources(SqlConnection db, DateTime first)
+{
+    var preview = new HashSet<string>(StringComparer.Ordinal); var file = new HashSet<string>(StringComparer.Ordinal);
+    using var cmd = new SqlCommand(@"
+SELECT ServiceNo, MAX(CASE WHEN Detail LIKE '%' + @mark THEN 1 ELSE 0 END), MAX(CASE WHEN Detail LIKE '%' + @mark THEN 0 ELSE 1 END)
+FROM dbo.PushLog_Monthly WHERE PushDate>=@from AND PushDate<@to AND Status='OK' GROUP BY ServiceNo", db) { CommandTimeout = 120 };
+    cmd.Parameters.AddWithValue("@mark", MonthlyPush.FromFileMark); cmd.Parameters.AddWithValue("@from", first); cmd.Parameters.AddWithValue("@to", first.AddMonths(1));
+    using var r = cmd.ExecuteReader();
+    while (r.Read())
+    {
+        var k = MeterList.Norm(r.GetString(0));
+        if (r.GetInt32(1) == 1) file.Add(k);
+        if (r.GetInt32(2) == 1) preview.Add(k);
+    }
+    return (preview.Count, file.Count, preview.Union(file).Count());
+}
+
 static string NotSentReason((string Status, string? Detail, DateTime PushDate)? b) => b switch
 {
     null => "Not attempted yet (no reading for the closing day, or not pushed)",
@@ -629,8 +660,9 @@ api.MapGet("/monthly/summary", (string date) =>
     using var db = new SqlConnection(connStr); db.Open();
     var best = MonthBest(db, first);
     var unique = best.Values.Count(v => v.Status == "OK");
+    var (viaPreview, viaFile, _) = MonthSources(db, first);
     var list = TryList(allMetersFile, out var listError);
-    if (list == null) return Results.Ok(new { month = first.ToString("yyyy-MM"), unique, hasList = false, listError });
+    if (list == null) return Results.Ok(new { month = first.ToString("yyyy-MM"), unique, viaPreview, viaFile, hasList = false, listError });
     int sentInList = 0;
     var reasons = new Dictionary<string, int>();
     foreach (var m in list.Meters)
@@ -644,7 +676,7 @@ api.MapGet("/monthly/summary", (string date) =>
     }
     return Results.Ok(new
     {
-        month = first.ToString("yyyy-MM"), unique, hasList = true, listName = list.Name, listTotal = list.Meters.Count,
+        month = first.ToString("yyyy-MM"), unique, viaPreview, viaFile, hasList = true, listName = list.Name, listTotal = list.Meters.Count,
         sentInList, notSent = list.Meters.Count - sentInList,
         reasons = reasons.OrderByDescending(x => x.Value).Select(x => new { reason = x.Key, count = x.Value })
     });

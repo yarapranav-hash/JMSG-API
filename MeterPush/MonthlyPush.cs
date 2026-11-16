@@ -300,7 +300,8 @@ class MonthlyPush
         var (required, _) = UploadColumns(prms, Expand);
         var columns = rows.SelectMany(r => r.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var missingCols = required.Where(n => !columns.Contains(n)).ToList();
-        if (missingCols.Count > 0) throw new InvalidOperationException("The file has no column for: " + string.Join(", ", missingCols) + ". The first row of the file must hold the column names.");
+        // no checks on the file: a missing column or a blank cell is simply not sent (the standard values still fill the fixed fields)
+        if (missingCols.Count > 0) Log("upload: no column for " + string.Join(", ", missingCols) + " - those fields are not sent");
         var known = prms.Select(p => p.Name).Append("service_no").Append("_row").ToHashSet(StringComparer.OrdinalIgnoreCase);
         var unknown = columns.Where(c => !known.Contains(c)).ToList();
         if (unknown.Count > 0) Log("upload: columns not used (not setMonthly parameters): " + string.Join(", ", unknown));
@@ -313,7 +314,6 @@ class MonthlyPush
         dataCols = LoadDataColumns();
 
         var items = new List<Item>(); var skips = new List<Skipped>();
-        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
         var info = new Info(null, null, null);
         int rowNo = 1;
         foreach (var row in rows)
@@ -347,7 +347,6 @@ class MonthlyPush
             if (key == "") key = byCompact.GetValueOrDefault(scno) ?? (scno != "" ? scno : $"row {rowNo}");
             var unique = values.GetValueOrDefault("ukscno") ?? "";
             var isDone = done.Contains(key);
-            void Skip(string why) => skips.Add(new Skipped(key, unique == "" ? null : unique, why, isDone, values, info));
 
             // already sent for this date (and not resending): counted as "already sent earlier", not checked and not shown as skipped
             if (isDone && !opts.IgnoreLog)
@@ -356,12 +355,7 @@ class MonthlyPush
                 continue;
             }
 
-            var empty = required.Where(n => string.IsNullOrEmpty(values.GetValueOrDefault(n))).ToList();
-            if (empty.Count > 0) { Skip($"file: row {rowNo} has no value for {string.Join(", ", empty)}"); continue; }
-            if (!Regex.IsMatch(unique, @"^\d{9}$")) { Skip($"file: row {rowNo} ukscno '{unique}' is not a 9-digit number"); continue; }
-            if (seen.TryGetValue(unique, out var first)) { Skip($"file: row {rowNo} repeats ukscno {unique} from row {first}"); continue; }
-            seen[unique] = rowNo;
-
+            // no checks: every row of the file is sent as it is
             items.Add(new Item(key, unique, values,
                 Soap.Envelope(Op, prms.Select(p => (p.Name, Quoted(p, values[p.Name])))), isDone, info));
         }
@@ -599,7 +593,8 @@ WHERE RK=1", conn) { CommandTimeout = 300 };
                 it => Soap.Post(http, plan.Endpoint, Op, it.Xml),
                 (it, ok, detail) => // runs one at a time (see ParallelSend)
                 {
-                    QueueWrite(new PendingWrite(plan.PushDate, it.ServiceNo, it.Unique, ok ? "OK" : "FAILED", detail, it.Values, MaskPassword(it.Xml), it.Info));
+                    // a send from an uploaded file is marked in the log text (FromFileMark) so the Monthly tab can count file sends and preview sends apart
+                    QueueWrite(new PendingWrite(plan.PushDate, it.ServiceNo, it.Unique, ok ? "OK" : "FAILED", plan.FileName != null ? detail + FromFileMark : detail, it.Values, MaskPassword(it.Xml), it.Info));
                     index++;
                     if (ok)
                     {
@@ -623,6 +618,7 @@ WHERE RK=1", conn) { CommandTimeout = 300 };
         return new ExecResult(pushed, failed, plan.NewSkips, responses, stoppedBecause);
     }
 
+    public const string FromFileMark = " (from file)"; // end of the PushLog_Monthly.Detail of a record sent from an uploaded Excel/CSV
     internal sealed record ExecProgress(int Index, int Total, int Pushed, int Failed, string ServiceNo, bool Ok, string Reply);
     internal sealed record ExecResult(int Pushed, int Failed, int Skipped, Dictionary<string, int> Replies, string? StoppedBecause);
 

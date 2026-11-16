@@ -125,7 +125,7 @@
 
     <div class="card" id="uploadCard">
       <h2>Or send from a file</h2>
-      <p class="muted small" style="margin:0 0 10px">Upload an Excel (.xlsx) or CSV file with one row per meter and the API values in it. The values are sent as they are (nothing is read from the meter tables). It uses the push date and the "also resend" tick above, and always shows the preview first.</p>
+      <p class="muted small" style="margin:0 0 10px">Upload an Excel (.xlsx) or CSV file with one row per meter and the API values in it. The values are sent as they are: nothing is read from the meter tables and none of the checks (MD limit, 120% increase, missing values) are applied. It uses the push date and the "also resend" tick above, and always shows the preview first.</p>
       <div class="row">
         <div><label for="upFile">File</label><input type="file" id="upFile" accept=".xlsx,.csv"></div>
         <button class="primary" id="btnUpload">Upload and preview</button>
@@ -683,6 +683,11 @@ async function showRun(r) {
 function firstOfMonth() { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1).toLocaleDateString('sv-SE'); }
 $('date').value = firstOfMonth();
 // the month of the selected push date: meters in the all-meters list, unique meters sent (any push day of the month) and meters not sent yet
+// meters accepted in the month by how they were sent; a meter sent both ways is in both numbers and counted once in the total
+function sourcesText(viaPreview, viaFile, total) {
+  const n = x => Number(x).toLocaleString();
+  return `via preview / automatic run <b>${n(viaPreview)}</b> &middot; via Excel upload <b>${n(viaFile)}</b> &middot; unique total <b>${n(total)}</b>`;
+}
 async function refreshMonthSummary() {
   const d = $('date').value;
   const set = (list, sent, not, label, notes) => {
@@ -693,9 +698,10 @@ async function refreshMonthSummary() {
   try {
     const r = await api('/monthly/summary?date=' + d);
     const label = 'unique meters sent in ' + new Date(r.month + '-01T00:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
-    if (!r.hasList) { set('-', Number(r.unique).toLocaleString(), '-', label, esc(r.listError || 'The all-meters file is not available.')); return; }
+    const src = `<b>Sent:</b> ${sourcesText(r.viaPreview, r.viaFile, r.unique)}<br>`;
+    if (!r.hasList) { set('-', Number(r.unique).toLocaleString(), '-', label, src + esc(r.listError || 'The all-meters file is not available.')); return; }
     set(Number(r.listTotal).toLocaleString(), Number(r.unique).toLocaleString(), Number(r.notSent).toLocaleString(), label,
-      `List file: <b>${esc(r.listName)}</b>. ` + (r.notSent ? '<b>Not sent:</b> ' + r.reasons.map(x => `${esc(x.reason)} (${Number(x.count).toLocaleString()})`).join(' &middot; ') : 'Every meter of the list was sent.'));
+      src + `List file: <b>${esc(r.listName)}</b>. ` + (r.notSent ? '<b>Not sent:</b> ' + r.reasons.map(x => `${esc(x.reason)} (${Number(x.count).toLocaleString()})`).join(' &middot; ') : 'Every meter of the list was sent.'));
   } catch (e) { set('-', '-', '-', 'unique meters sent this month', ''); }
 }
 $('date').addEventListener('change', refreshMonthSummary);
@@ -741,9 +747,9 @@ async function loadUploadInfo() {
   try {
     const i = await api('/upload/info');
     $('upInfo').innerHTML =
-      '<p style="margin:0 0 6px">The first row holds the column names (same names as the API fields). These columns are <b>required</b> and every row needs a value in them:</p>' +
+      '<p style="margin:0 0 6px">The first row holds the column names (same names as the API fields). Nothing in the file is checked: every row is sent as it is, and a blank cell or a missing column is simply not sent. The data columns are:</p>' +
       `<p style="margin:0 0 8px"><code>${i.required.map(esc).join(', ')}</code></p>` +
-      '<p style="margin:0 0 6px">These are optional. If the column is missing, or a cell is blank, the standard value is used:</p>' +
+      '<p style="margin:0 0 6px">For these fixed fields, if the column is missing or a cell is blank, the standard value is used:</p>' +
       '<p style="margin:0 0 8px">' + i.optional.map(o => `<code>${esc(o.name)}</code> = ${esc(o.standard) || '(empty)'}`).join(' &middot; ') + '</p>' +
       '<p style="margin:0 0 6px">Dates can be typed as text in the same format as the History screen (for example 14/10/2026 11:30:00 PM) or as normal Excel dates. Leave status and billing_status blank (they become 01). An optional <code>service_no</code> column (like 0216 00011) lets the page recognise meters already sent. Only the first sheet is read. Username and password are always taken from the settings.</p>';
     upLoaded = true;
@@ -840,6 +846,8 @@ async function loadPlan(id) {
   $('breakdown').innerHTML = (plan.openingFile
     ? `<div class="muted small" style="margin-bottom:6px"><b>Opening readings from ${esc(plan.openingFile)}:</b> used for ${plan.openingFromFile} meter(s); the other meters use the normal opening reading (push date minus one month).`
       + (plan.openingMismatch ? ` ${plan.openingMismatch} meter(s) have another service number in the file and were not matched.` : '') + '</div>' : '')
+    + (plan.sentTotal
+    ? `<div class="muted small" style="margin-bottom:6px"><b>Sent this month:</b> ${sourcesText(plan.viaPreview, plan.viaFile, plan.sentTotal)}</div>` : '')
     + (plan.quick
     ? `<div class="muted small" style="margin-bottom:6px"><b>Quick test:</b> only ${plan.examined} meter(s) were checked (until ${plan.limit} were ready), so the counts below are not for the whole day. Leave the test box empty for the full run.</div>` : '')
     + (plan.skippedBreakdown.length
