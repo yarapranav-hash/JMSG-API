@@ -18,6 +18,7 @@ class HourlyPush
     readonly HttpClient http;
     readonly Dictionary<string, string> global;
     readonly Action<string> logSink;
+    public HashSet<string>? Allowed { get; init; } // services (no spaces, upper case) that may be sent; null = all
 
     public HourlyPush(SqlConnection db, string connStr, HttpClient http, Dictionary<string, string> global, Action<string>? log = null)
     {
@@ -201,6 +202,8 @@ WHERE RK=1", conn) { CommandTimeout = 300 };
         DateTime date, int hour, List<HItem> items, List<HSkip> skips)
     {
         void Skip(string? unique, string why) => skips.Add(new HSkip(no, unique, why));
+        // only the meters of the meter list are sent (the web app passes the list in Allowed; null = no restriction, console app)
+        if (Allowed != null && !Allowed.Contains(no.Replace(" ", "").Trim().ToUpperInvariant())) { Skip(null, MonthlyPush.NotInListReason); return; }
         if (!services.TryGetValue(no, out var svc)) { Skip(null, "service not found in ServiceDetails (or not active)"); return; }
         if (!Regex.IsMatch(svc.Unique ?? "", @"^\d{9}$")) { Skip(svc.Unique, "no valid 9-digit UniqueServiceNo in ServiceDetails"); return; }
 

@@ -18,6 +18,7 @@ var app = builder.Build();
 // the full list of meters (Excel/CSV with a 'service' column): the Monthly tab shows which of them were not sent
 var allMetersFile = builder.Configuration["AllMetersFile"] is { Length: > 0 } cfgList
     ? cfgList : Path.GetFullPath(Path.Combine(app.Environment.ContentRootPath, "..", "All meter numbers.xlsx"));
+Runner.AllMetersFile = allMetersFile;
 
 app.UseResponseCompression();
 app.UseDefaultFiles();
@@ -51,8 +52,21 @@ api.MapPost("/preview", (PreviewReq req) =>
     Runner.StoredOpening? opening = null;
     if (!string.IsNullOrEmpty(req.OpeningId) && !Runner.Openings.TryGetValue(req.OpeningId, out opening))
         return Results.BadRequest(new { error = "The opening-readings file is no longer loaded - choose it again (or clear it)." });
-    var job = Runner.StartPreview(connStr, date, req.Limit is > 0 ? req.Limit : null, req.IgnoreLog, req.Auto, opening, out var error);
+    var allowed = AllowedServices(out var listError);
+    if (allowed == null) return Results.BadRequest(new { error = listError });
+    var job = Runner.StartPreview(connStr, date, req.Limit is > 0 ? req.Limit : null, req.IgnoreLog, req.Auto, opening, allowed, out var error);
     return job == null ? Results.Conflict(new { error }) : Results.Ok(new { jobId = job.Id });
+});
+
+// the template for the opening-readings file: sheet 1 = the four column names only (the sheet that is read), sheet 2 = what to fill
+api.MapGet("/opening/template", () =>
+{
+    var book = XlsxWriter.Build(new[]
+    {
+        ("Opening readings", new List<string[]> { OpeningFile.TemplateColumns }),
+        ("How to fill", OpeningFile.TemplateHelp.ToList())
+    });
+    return Results.File(book, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "opening_readings_template.xlsx");
 });
 
 // ---- opening readings from a file (.xlsx / .csv): kept in memory, then picked in Preview with its id
@@ -98,12 +112,14 @@ api.MapPost("/upload", async (HttpRequest req) =>
     if (file == null || file.Length == 0) return Results.BadRequest(new { error = "Choose a file to upload." });
     if (!DateTime.TryParseExact(form["date"].ToString(), "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out var date))
         return Results.BadRequest(new { error = "Push date must be yyyy-MM-dd." });
+    var allowed = AllowedServices(out var listError);
+    if (allowed == null) return Results.BadRequest(new { error = listError });
     try
     {
         using var stream = file.OpenReadStream();
         var rows = UploadFile.Read(file.FileName, stream);
         var notes = new List<string>();
-        var sp = Runner.PlanUpload(connStr, date, form["ignoreLog"].ToString() == "true", rows, file.FileName, notes);
+        var sp = Runner.PlanUpload(connStr, date, form["ignoreLog"].ToString() == "true", rows, file.FileName, notes, allowed);
         return Results.Ok(new { planId = sp.Id, notes });
     }
     catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
@@ -646,6 +662,14 @@ static MeterList.Data? TryList(string path, out string? error)
     { error = ex is FileNotFoundException ? $"The all-meters file was not found: {path}" : $"The all-meters file could not be read ({path}): {ex.Message}"; return null; }
 }
 
+// The monthly push sends only the meters of the all-meters file. When the file cannot be read nothing is sent (an error is shown), never "everything".
+HashSet<string>? AllowedServices(out string? error)
+{
+    var list = TryList(allMetersFile, out var e);
+    error = e == null ? null : e + " - the monthly push only sends the meters of this file, so nothing can be previewed or sent until it can be read.";
+    return list == null ? null : list.Meters.Select(m => MeterList.Norm(m.Service)).ToHashSet(StringComparer.Ordinal);
+}
+
 static bool ParseMonth(string date, out DateTime first)
 {
     first = default;
@@ -850,9 +874,11 @@ static string Csv(string v) => v.Contains(',') || v.Contains('"') ? "\"" + v.Rep
 static string SkipLabel(string why)
 {
     var w = why.ToLowerInvariant();
+    if (w.StartsWith("not in the meter list")) return "Not in the meter list";
     if (w.StartsWith("no reading for")) return "No opening reading";
     if (w.StartsWith("no rmd")) return "No MD reading";
-    if (w.StartsWith("increase")) return "Consumption increase above the limit";
+    if (w.StartsWith("increase") || w.StartsWith("consumption ")) return "Consumption increase above the limit";
+    if (w.StartsWith("no consumed units")) return "No consumption from last month";
     if (w.StartsWith("closing <")) return "Closing reading below opening";
     if (w.StartsWith("rmd_")) return "MD value above the limit";
     if (w.StartsWith("no valid 9-digit")) return "No valid unique service number";
@@ -867,6 +893,7 @@ static string? HV(HourlyPush.HItem i, string name) => i.Values.TryGetValue(name,
 static string HourlySkipLabel(string why)
 {
     var w = why.ToLowerInvariant();
+    if (w.StartsWith("not in the meter list")) return "Not in the meter list";
     if (w.StartsWith("latest reading is at")) return "Latest reading is outside the chosen hour";
     if (w.StartsWith("no reading at") || w.StartsWith("no reading for")) return "No reading in this hour";
     if (w.StartsWith("no value in the reading")) return "Value missing in the reading";

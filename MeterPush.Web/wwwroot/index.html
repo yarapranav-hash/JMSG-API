@@ -114,8 +114,9 @@
         <button class="secondary" id="btnNotSentXl" title="Meters of the list that were not accepted in the push date's month, with the reason and the values that were built for them.">Download not sent (Excel)</button>
       </div>
       <div class="row" style="margin-top:10px">
-        <div><label for="openFile" title="Excel/CSV with METER NO, CLOSING READING and Present month reading date. The closing reading in the file is used as the opening reading of this push, and its date as op_rdgdt.">Opening readings from Excel (optional)</label><input type="file" id="openFile" accept=".xlsx,.csv"></div>
+        <div><label for="openFile" title="Excel/CSV with Service No, UKSCNO, Opening Reading and Opening Date (use Download template). The reading in the file is used as the opening reading of this push, and its date as op_rdgdt. Meters not in the file use the normal opening reading.">Opening readings from Excel (optional)</label><input type="file" id="openFile" accept=".xlsx,.csv"></div>
         <button class="secondary hidden" id="openClear">Clear file</button>
+        <button class="secondary" id="openTemplate" title="Excel file with the columns Service No, UKSCNO, Opening Reading, Opening Date and a sheet that explains what to fill.">Download template (Excel)</button>
       </div>
       <div class="muted small" id="openNote" style="margin:6px 0 0"></div>
       <p class="muted small" id="modeNote" style="margin:10px 0 0">Preview only reads the meter data and shows what would be sent. Nothing goes to the vendor until you press Send.</p>
@@ -786,6 +787,12 @@ $('btnUpload').onclick = async () => {
 
 // ---------- opening readings from a file (optional): uploaded as soon as it is chosen, used by the next Preview
 let openingId = null;
+$('openTemplate').onclick = async () => {
+  const res = await api('/opening/template', { raw: true });
+  if (!res.ok) { alert('Download failed'); return; }
+  const blob = await res.blob(); const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'opening_readings_template.xlsx'; a.click();
+};
 function clearOpening() { openingId = null; $('openFile').value = ''; $('openClear').classList.add('hidden'); $('openNote').innerHTML = ''; }
 $('openClear').onclick = clearOpening;
 $('openFile').onchange = async () => {

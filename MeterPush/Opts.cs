@@ -5,8 +5,8 @@
 class Opts
 {
     public bool DryRun; public bool IgnoreLog; public bool FullRead; public string Op = "both"; public int Limit; public int VerifyQuick; public DateTime? Date; public string? Csv;
-    public Dictionary<string, OpeningRow>? Opening; public string? OpeningName;
+    public Dictionary<string, OpeningRow>? Opening; public string? OpeningName; public HashSet<string>? Allowed; // Allowed: only these services (no spaces, upper case) are sent; null = no restriction (console app)
 }
 
 // One meter of an opening-readings file: the reading, the date it was taken (null = not in the file) and the service number (null = not in the file)
-record OpeningRow(decimal Kwh, DateTime? Date, string? ServiceNo);
+record OpeningRow(decimal Kwh, DateTime? Date, string? ServiceNo, string? Unique = null);

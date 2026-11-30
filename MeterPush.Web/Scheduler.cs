@@ -224,21 +224,25 @@ Replies=@r, Message=@m, FinishedOn=CASE WHEN @fin=1 THEN GETDATE() ELSE Finished
     }
 
     // different meters with a FAILED record on this reading date (any hour)
-    public static int DistinctFailed(string connStr, DateTime date)
-    {
-        using var db = new SqlConnection(connStr); db.Open();
-        using var cmd = new SqlCommand("SELECT COUNT(DISTINCT ServiceNo) FROM dbo.PushLog_Hourly WHERE ReadingDate=@d AND Status='FAILED'", db);
-        cmd.Parameters.AddWithValue("@d", date.Date);
-        return Convert.ToInt32(cmd.ExecuteScalar());
-    }
+    public static int DistinctFailed(string connStr, DateTime date) => DistinctCount(connStr, date, "FAILED");
 
     // how many DIFFERENT meters were accepted on the date, over all hours (a meter sent every hour counts once; manual sends count too)
-    public static int DistinctSent(string connStr, DateTime date)
+    public static int DistinctSent(string connStr, DateTime date) => DistinctCount(connStr, date, "OK");
+
+    // These two numbers are only shown in the Automatic tab, which asks for them every few seconds while a run is active. The query is slow on
+    // a big log that is being written to, so: read without waiting for the writers (NOLOCK, a figure a few records off for a moment is fine),
+    // allow 120 s, and reuse the last answer for 30 s.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<(DateTime, string), (DateTime At, int Value)> distinctCache = new();
+    static int DistinctCount(string connStr, DateTime date, string status)
     {
+        var key = (date.Date, status);
+        if (distinctCache.TryGetValue(key, out var hit) && DateTime.UtcNow - hit.At < TimeSpan.FromSeconds(30)) return hit.Value;
         using var db = new SqlConnection(connStr); db.Open();
-        using var cmd = new SqlCommand("SELECT COUNT(DISTINCT ServiceNo) FROM dbo.PushLog_Hourly WHERE ReadingDate=@d AND Status='OK'", db) { CommandTimeout = 120 };
-        cmd.Parameters.AddWithValue("@d", date.Date);
-        return Convert.ToInt32(cmd.ExecuteScalar());
+        using var cmd = new SqlCommand("SELECT COUNT(DISTINCT ServiceNo) FROM dbo.PushLog_Hourly WITH (NOLOCK) WHERE ReadingDate=@d AND Status=@s", db) { CommandTimeout = 120 };
+        cmd.Parameters.AddWithValue("@d", date.Date); cmd.Parameters.AddWithValue("@s", status);
+        var value = Convert.ToInt32(cmd.ExecuteScalar());
+        distinctCache[key] = (DateTime.UtcNow, value);
+        return value;
     }
 
     public static void Fail(string connStr, int runId, string message)

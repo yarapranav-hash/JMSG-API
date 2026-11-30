@@ -105,13 +105,13 @@ static class Runner
     }
 
     // auto = Automatic mode: after the preview is built the records are sent straight away, in the same job (no review step)
-    public static Job? StartPreview(string connStr, DateTime date, int? limit, bool ignoreLog, bool auto, StoredOpening? opening, out string? error) =>
+    public static Job? StartPreview(string connStr, DateTime date, int? limit, bool ignoreLog, bool auto, StoredOpening? opening, HashSet<string>? allowed, out string? error) =>
         TryStart("preview", date.ToString("yyyy-MM-dd"), job =>
         {
             var (db, global) = Open(connStr);
             using var dbScope = db;
             using var http = new HttpClient();
-            var opts = new Opts { Op = "monthly", Date = date, Limit = limit ?? 0, IgnoreLog = ignoreLog, DryRun = true, Opening = opening?.Rows, OpeningName = opening?.Name };
+            var opts = new Opts { Op = "monthly", Date = date, Limit = limit ?? 0, IgnoreLog = ignoreLog, DryRun = true, Opening = opening?.Rows, OpeningName = opening?.Name, Allowed = allowed };
             var plan = new MonthlyPush(db, connStr, http, global, opts, job.Log).Plan();
             var sp = new StoredPlan { Plan = plan, Opts = opts };
             Plans[sp.Id] = sp;
@@ -129,12 +129,12 @@ static class Runner
         }, out error);
 
     // records from an uploaded file: checked on the spot (no meter tables are read), kept as a plan that is previewed and sent like any other
-    public static StoredPlan PlanUpload(string connStr, DateTime date, bool ignoreLog, List<Dictionary<string, string>> rows, string fileName, List<string> notes)
+    public static StoredPlan PlanUpload(string connStr, DateTime date, bool ignoreLog, List<Dictionary<string, string>> rows, string fileName, List<string> notes, HashSet<string>? allowed)
     {
         var (db, global) = Open(connStr);
         using var dbScope = db;
         using var http = new HttpClient();
-        var opts = new Opts { Op = "monthly", Date = date, IgnoreLog = ignoreLog, DryRun = true };
+        var opts = new Opts { Op = "monthly", Date = date, IgnoreLog = ignoreLog, DryRun = true, Allowed = allowed };
         var plan = new MonthlyPush(db, connStr, http, global, opts, notes.Add).PlanFromRows(date, rows, fileName);
         var sp = new StoredPlan { Plan = plan, Opts = opts };
         Plans[sp.Id] = sp;
@@ -162,13 +162,28 @@ static class Runner
 
     public static readonly ConcurrentDictionary<string, StoredHourlyPlan> HPlans = new();
 
+    // path of the all-meters file (set at start-up from appsettings.json "AllMetersFile")
+    public static string AllMetersFile = "";
+
+    // The hourly push sends only the meters of the all-meters file. When it cannot be read the run fails with a message and sends nothing
+    // (never "everything"). Throws InvalidOperationException with the reason.
+    public static HashSet<string> AllowedServices()
+    {
+        try { return MeterList.Load(AllMetersFile).Meters.Select(m => MeterList.Norm(m.Service)).ToHashSet(StringComparer.Ordinal); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.Xml.XmlException)
+        {
+            throw new InvalidOperationException((ex is FileNotFoundException ? $"The all-meters file was not found: {AllMetersFile}" : $"The all-meters file could not be read ({AllMetersFile}): {ex.Message}")
+                + " - only the meters of this file are sent, so nothing is sent until it can be read.");
+        }
+    }
+
     public static Job? StartHourlyPreview(string connStr, DateTime date, int hour, int? limit, bool ignoreLog, bool auto, out string? error) =>
         TryStart("preview", $"{date:yyyy-MM-dd} {hour:00}:00", job =>
         {
             var (db, global) = Open(connStr);
             using var dbScope = db;
             using var http = new HttpClient();
-            var plan = new HourlyPush(db, connStr, http, global, job.Log).Plan(date, hour, limit ?? 0, ignoreLog);
+            var plan = new HourlyPush(db, connStr, http, global, job.Log) { Allowed = AllowedServices() }.Plan(date, hour, limit ?? 0, ignoreLog);
             var sp = new StoredHourlyPlan { Plan = plan };
             HPlans[sp.Id] = sp;
             job.PlanId = sp.Id;
@@ -211,7 +226,7 @@ static class Runner
                         var (db, global) = Open(connStr);
                         using var dbScope = db;
                         using var http = new HttpClient();
-                        plan = new HourlyPush(db, connStr, http, global, job.Log).Plan(date, hour, 0, false);
+                        plan = new HourlyPush(db, connStr, http, global, job.Log) { Allowed = AllowedServices() }.Plan(date, hour, 0, false);
                         break;
                     }
                     catch (Exception ex) when (attempt < 3)

@@ -168,13 +168,13 @@ class MonthlyPush
 
     sealed record EvalCtx(List<Param> Prms, DateTime PushDate, List<DateTime> OpenDates, int Lookback, List<DateTime> MdDates,
         Dictionary<string, Svc> Services, HashSet<string> Done, Dictionary<string, Reading> OldR, Dictionary<string, Reading> PrevEndR,
-        decimal MaxIncreasePct, decimal MaxMd, Dictionary<string, OpeningRow>? Opening);
+        decimal MaxIncreasePct, decimal MaxMd, Dictionary<string, OpeningRow>? Opening, Dictionary<string, decimal> PrevConsumed);
 
     EvalCtx MakeCtx(List<Param> prms, DateTime pushDate, List<DateTime> openDates, int lookback, List<DateTime> mdDates,
         Dictionary<string, Svc> services, HashSet<string> done, Dictionary<string, Reading> oldR, Dictionary<string, Reading> prevEndR) =>
         new(prms, pushDate, openDates, lookback, mdDates, services, done, oldR, prevEndR,
             decimal.Parse(global.GetValueOrDefault("MONTHLY_MAX_INCREASE_PCT", "120"), Inv),
-            decimal.Parse(global.GetValueOrDefault("MONTHLY_MAX_MD", "6"), Inv), opts.Opening);
+            decimal.Parse(global.GetValueOrDefault("MONTHLY_MAX_MD", "6"), Inv), opts.Opening, LoadPrevConsumed(pushDate));
 
     // ---- opening readings from an uploaded file (Opts.Opening): matched by meter number (the closing reading's MSN), then cross-checked on the service number.
     // A meter that is not in the file, or whose service number differs, keeps the normal opening reading (push date minus one month).
@@ -182,11 +182,16 @@ class MonthlyPush
 
     static string NormSvc(string s) => s.Replace(" ", "").Trim().ToUpperInvariant();
 
-    Reading? OpeningFromFile(EvalCtx c, string serviceNo, Reading cur)
+    // A file with a meter number column is keyed by meter number. A file without one (Service No / UKSCNO / Opening Reading / Opening Date) is keyed
+    // "S:" + service number without spaces. A meter whose service number or ukscno differs from the row in the file is not matched.
+    Reading? OpeningFromFile(EvalCtx c, string serviceNo, string unique, Reading cur)
     {
         var msn = cur.GetValueOrDefault("MSN")?.Trim().ToUpperInvariant();
-        if (string.IsNullOrEmpty(msn) || !c.Opening!.TryGetValue(msn, out var o)) return null;
-        if (o.ServiceNo != null && NormSvc(o.ServiceNo) != NormSvc(serviceNo)) { openMismatch++; return null; }
+        OpeningRow? o = null;
+        if (!string.IsNullOrEmpty(msn)) c.Opening!.TryGetValue(msn, out o);
+        if (o == null) c.Opening!.TryGetValue("S:" + NormSvc(serviceNo), out o);
+        if (o == null) return null;
+        if ((o.ServiceNo != null && NormSvc(o.ServiceNo) != NormSvc(serviceNo)) || (o.Unique != null && o.Unique != unique)) { openMismatch++; return null; }
         var date = (o.Date ?? c.OpenDates[0]).ToString("yyyy-MM-dd", Inv);
         var r = new Reading { [KwhColumn] = o.Kwh.ToString(Inv), [ReadDate] = date };
         openFromFile++;
@@ -210,13 +215,16 @@ class MonthlyPush
             var info = new Info(null, null, null);
             void Skip(string? u, string why) => skips.Add(new Skipped(serviceNo, u, why, isDone, vals, info));
 
+            // only the meters of the meter list are sent (the web app passes the list in Opts.Allowed)
+            if (opts.Allowed != null && !opts.Allowed.Contains(NormSvc(serviceNo))) { Skip(null, NotInListReason); continue; }
+
             // ukscno is ServiceDetails.UniqueServiceNo (9 digits); the service must exist in ServiceDetails
             if (!c.Services.TryGetValue(serviceNo, out var svc)) { Skip(null, "service not found (active) in ServiceDetails"); continue; }
             if (!Regex.IsMatch(svc.Unique ?? "", @"^\d{9}$")) { Skip(svc.Unique, "no valid 9-digit UniqueServiceNo in ServiceDetails"); continue; }
             var unique = svc.Unique!;
 
             // opening reading: only used for the sanity checks below, it is NOT sent
-            var old = c.Opening != null ? OpeningFromFile(c, serviceNo, cur) : null;
+            var old = c.Opening != null ? OpeningFromFile(c, serviceNo, unique, cur) : null;
             if (old == null && !c.OldR.TryGetValue(serviceNo, out old)) { Skip(unique, $"no reading for {openDates[0]:yyyy-MM-dd}, the day before, or {openDates[2]:yyyy-MM-dd} to {openDates[^1]:yyyy-MM-dd} (opening)"); continue; }
 
             var prevEnd = c.PrevEndR.GetValueOrDefault(serviceNo);
@@ -243,13 +251,15 @@ class MonthlyPush
             var diff = closeKwh - openKwh;
             if (Math.Round(diff, 2) < -1) { Skip(unique, $"closing < opening (consumed {diff:0.##}) - meter replaced/rolled over?"); continue; }
 
-            // hold back services whose kWh jumped by more than maxIncreasePct between opening and closing
-            // opening 0: any positive closing is an unbounded increase
-            if (openKwh > 0 ? diff / openKwh * 100m > c.MaxIncreasePct : diff > 0)
+            // hold back services whose consumption is more than MONTHLY_MAX_INCREASE_PCT above last month's: the limit is last month's consumed_units
+            // plus that percentage (500 and 120% -> 500 + 600 = 1100). Last month's value is the consumed_units sent last month (PushData_Monthly, accepted).
+            // No value last month (not sent last month, or blank): nothing to compare with, so the service is NOT sent (a 0 last month is a value: the limit is then 0).
+            if (!c.PrevConsumed.TryGetValue(serviceNo.Trim(), out var prev))
+            { Skip(unique, NoPrevConsumptionReason); continue; }
+            if (decimal.TryParse(values.GetValueOrDefault("consumed_units"), NumberStyles.Any, Inv, out var consumed))
             {
-                var pctText = openKwh > 0 ? $"{diff / openKwh * 100m:0.##}%" : "n/a (opening 0)";
-                Skip(unique, $"increase {pctText} > {c.MaxIncreasePct}% (opening {openKwh:0.##}, closing {closeKwh:0.##})");
-                continue;
+                var limit = prev * (1 + c.MaxIncreasePct / 100m);
+                if (consumed > limit) { Skip(unique, $"consumption {consumed:0.##} > {limit:0.##} (last month {prev:0.##} + {c.MaxIncreasePct}%)"); continue; }
             }
 
             // maximum demand above the limit (also catches glitch readings with absurd MD values)
@@ -355,7 +365,11 @@ class MonthlyPush
                 continue;
             }
 
-            // no checks: every row of the file is sent as it is
+            // the only check: the meter must be in the meter list (when the web app passes it)
+            if (opts.Allowed != null && !opts.Allowed.Contains(NormSvc(key)))
+            { skips.Add(new Skipped(key, unique == "" ? null : unique, NotInListReason, isDone, values, info)); continue; }
+
+            // no other checks: every row of the file is sent as it is
             items.Add(new Item(key, unique, values,
                 Soap.Envelope(Op, prms.Select(p => (p.Name, Quoted(p, values[p.Name])))), isDone, info));
         }
@@ -618,7 +632,9 @@ WHERE RK=1", conn) { CommandTimeout = 300 };
         return new ExecResult(pushed, failed, plan.NewSkips, responses, stoppedBecause);
     }
 
-    public const string FromFileMark = " (from file)"; // end of the PushLog_Monthly.Detail of a record sent from an uploaded Excel/CSV
+    public const string NoPrevConsumptionReason = "no consumed units from last month to compare with (not sent last month, or no value) - a meter is only sent when last month's consumption is known";
+    public const string NotInListReason = "not in the meter list - only the meters of the meter list are sent";
+    public const string FromFileMark =" (from file)"; // end of the PushLog_Monthly.Detail of a record sent from an uploaded Excel/CSV
     internal sealed record ExecProgress(int Index, int Total, int Pushed, int Failed, string ServiceNo, bool Ok, string Reply);
     internal sealed record ExecResult(int Pushed, int Failed, int Skipped, Dictionary<string, int> Replies, string? StoppedBecause);
 
@@ -924,6 +940,29 @@ VALUES (@d{k}, @n{k}, @u{k}, @o{k}, @r{k}, @ok{k}, @od{k}, @md{k}, @x{k}{(vars.C
                 d[no] = s;
         }
         return d;
+    }
+
+    // Last month's consumption per service: consumed_units of the latest accepted record in the calendar month before pushDate's month
+    // (what was sent). A number of 0 or more is kept; a service with no value is not in the dictionary. No PushData_Monthly table: empty.
+    Dictionary<string, decimal> LoadPrevConsumed(DateTime pushDate)
+    {
+        var result = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        var from = new DateTime(pushDate.Year, pushDate.Month, 1).AddMonths(-1);
+        try
+        {
+            using var cmd = new SqlCommand(@"
+SELECT ServiceNo, consumed_units FROM (
+  SELECT ServiceNo, consumed_units, ROW_NUMBER() OVER (PARTITION BY ServiceNo ORDER BY PushedOn DESC, DataId DESC) rn
+  FROM dbo.PushData_Monthly WHERE Outcome='OK' AND PushDate>=@from AND PushDate<@to) x WHERE rn=1", db) { CommandTimeout = 120 };
+            cmd.Parameters.AddWithValue("@from", from); cmd.Parameters.AddWithValue("@to", from.AddMonths(1));
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                if (!r.IsDBNull(1) && decimal.TryParse(Convert.ToString(r.GetValue(1), Inv), NumberStyles.Any, Inv, out var v) && v >= 0)
+                    result[r.GetString(0).Trim()] = v;
+        }
+        catch (SqlException ex) { Log($"setMonthly: last month's consumption could not be read ({ex.Message}) - the consumption check is not applied"); }
+        Log($"setMonthly: last month's consumption ({from:yyyy-MM}) known for {result.Count} service(s)");
+        return result;
     }
 
     // "Already sent" = accepted (OK) for ANY push date in the same calendar month as pushDate. A meter sent on 01-10 is not sent again
