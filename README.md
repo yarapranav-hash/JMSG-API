@@ -33,7 +33,11 @@ winamr/
     UploadFile.cs                 reads an uploaded .xlsx / .csv file
     XlsxWriter.cs                 writes the Excel downloads
     wwwroot/index.html            the page (Monthly, Hourly: Manual, Hourly: Automatic, History tabs)
-    start-web.bat                 starts the page
+    start-web.bat                 starts the page (by hand)
+    run-forever.bat               keeps the page running and starts it again if it stops (used by the automatic start)
+    install-autostart.ps1         registers the Windows task that starts the page when Windows starts
+    remove-autostart.ps1          removes that task
+    logs/                         autostart.log (starts / stops) and web.log (last run's output); not in git
     appsettings.json              connection string, access code, address (http://0.0.0.0:5080), AllMetersFile
   sql/                            run these yourself (SSMS or sqlcmd -I)
     01_create_PushConfig.sql          global settings + hourly draft mapping
@@ -114,6 +118,22 @@ dotnet build -c Release          # once, and after any code change
 ```
 
 Keep that window open while the page is in use. Press `Ctrl+C` (and answer `Y`) to stop it. The window also shows the push log lines.
+
+**Start automatically when Windows starts (so a restart of the PC brings the page back, including the hourly scheduler):**
+
+1. Build once: `dotnet build -c Release` in `MeterPush.Web`. Stop any page started by hand (Ctrl+C), otherwise the automatic copy waits for it.
+2. In PowerShell **as administrator**, one line at a time:
+   ```powershell
+   cd C:\Users\ecil\Desktop\winamr\MeterPush.Web
+   powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1
+   Start-ScheduledTask -TaskName MeterPushWeb
+   ```
+3. It registers the Windows task `MeterPushWeb`: it runs as SYSTEM (nobody has to log in), starts 1 minute after Windows starts, and runs `run-forever.bat`, which starts the page again 30 seconds after it stops or crashes. It never starts a second copy while port 5080 is in use (so a page started by hand is left alone). It runs the **built** files; it does not build.
+4. Check: `Get-ScheduledTask -TaskName MeterPushWeb` (State `Running`), `MeterPush.Web\logs\autostart.log` (a "starting" line per start), and open `http://<PC>:5080`.
+5. After a code change: `Stop-ScheduledTask -TaskName MeterPushWeb`, `dotnet build -c Release`, `Start-ScheduledTask -TaskName MeterPushWeb`. (Stopping the task does not always stop the page itself; if port 5080 is still in use, end `dotnet.exe` running `MeterPush.Web.dll` in Task Manager.)
+6. Remove: `powershell -ExecutionPolicy Bypass -File .\remove-autostart.ps1` (as administrator).
+
+After a restart the hourly scheduler catches up the current hour until HH:59; hours missed while the PC was off still need Hourly: Manual.
 
 **Without the UI (command line):** see the commands at the top of this section; run them from `C:\Users\ecil\Desktop\winamr\MeterPush`.
 
